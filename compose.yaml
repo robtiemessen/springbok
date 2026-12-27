@@ -1,9 +1,6 @@
 services:
   web:
-    build:
-      context: .
-      target: busybox # or alpine
-    image: springbok:busybox
+    image: ghcr.io/robtiemessen/springbok:busybox # or :alpine
     environment:
       DOMAIN: ${DOMAIN:-} # empty = plain HTTP only
       ACME_EMAIL: ${ACME_EMAIL:-}

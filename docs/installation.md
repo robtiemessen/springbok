@@ -1,24 +1,20 @@
 # Installation
 
-You need Docker with BuildKit (standard since Docker 23). Nothing else: Rust is
-only used inside the build.
+You need Docker. The images support Intel/AMD (amd64) and ARM (arm64).
 
-## Build the image
+| Image | |
+|---|---|
+| `ghcr.io/robtiemessen/springbok` | BusyBox, the smallest. Also tagged `busybox`. |
+| `ghcr.io/robtiemessen/springbok:alpine` | Alpine, with a package manager for installing debugging tools. |
 
-From a clone of this repository:
-
-```sh
-docker build --target busybox -t springbok:busybox .
-docker build --target alpine  -t springbok:alpine  .
-```
-
-Both contain the same static binary. BusyBox is the smaller one; Alpine adds a
-package manager for when you want to install debugging tools.
+Both contain the same static binary. **Only the newest build is kept**, so there
+are no version tags to pin or roll back to. If you need a fixed version, build it
+yourself or copy the image to your own registry.
 
 ## Serve a folder
 
 ```sh
-docker run -d --name web -p 80:80 -v ./public:/www:ro springbok:busybox
+docker run -d --name web -p 80:80 -v ./public:/www:ro ghcr.io/robtiemessen/springbok
 ```
 
 Files must be readable by everyone (`chmod -R a+rX public`), because the
@@ -27,7 +23,7 @@ container doesn't run as root.
 ## Or bake your site into an image
 
 ```dockerfile
-FROM springbok:busybox
+FROM ghcr.io/robtiemessen/springbok
 COPY public /www
 ```
 
@@ -39,7 +35,7 @@ Set the hostname and Springbok obtains and renews the certificate itself:
 docker run -d --name web -p 80:80 -p 443:443 \
   -e DOMAIN=example.com,www.example.com \
   -v ./public:/www:ro -v certs:/data \
-  springbok:busybox
+  ghcr.io/robtiemessen/springbok
 ```
 
 - The hostname must resolve to this machine and **port 443 must be reachable from
@@ -58,7 +54,7 @@ docker run -d --name web -p 80:80 -p 443:443 \
 docker run -d --name web -p 80:80 -p 443:443 \
   -e TLS_CERT=/tls/cert.pem -e TLS_KEY=/tls/key.pem \
   -v ./public:/www:ro -v ./tls:/tls:ro \
-  springbok:busybox
+  ghcr.io/robtiemessen/springbok
 ```
 
 ## Docker Compose
@@ -67,9 +63,11 @@ docker run -d --name web -p 80:80 -p 443:443 \
 read-only, no capabilities, no privilege escalation.
 
 ```sh
-docker compose up -d --build                      # HTTP
-DOMAIN=example.com docker compose up -d --build   # HTTPS
+docker compose up -d                      # HTTP
+DOMAIN=example.com docker compose up -d   # HTTPS
 ```
+
+To update Springbok: `docker compose pull && docker compose up -d`.
 
 ## Update your content
 
@@ -78,6 +76,15 @@ connections, and also picks up a renewed `TLS_CERT` and `TLS_KEY`:
 
 ```sh
 docker kill -s HUP web
+```
+
+## Build the image yourself
+
+From a clone of this repository, with BuildKit (standard since Docker 23):
+
+```sh
+docker build --target busybox -t springbok:busybox .
+docker build --target alpine  -t springbok:alpine  .
 ```
 
 ## Without Docker

@@ -14,18 +14,15 @@ certificate too.
 
 ## Quick start
 
-From a clone of this repository:
-
 ```sh
-docker build --target busybox -t springbok:busybox .
-docker run -p 80:80 -v ./public:/www:ro springbok:busybox
+docker run -p 80:80 -v ./public:/www:ro ghcr.io/robtiemessen/springbok
 ```
 
 Open <http://localhost>. For HTTPS, on a server your hostname points to:
 
 ```sh
 docker run -p 80:80 -p 443:443 -e DOMAIN=example.com \
-  -v ./public:/www:ro -v certs:/data springbok:busybox
+  -v ./public:/www:ro -v certs:/data ghcr.io/robtiemessen/springbok
 ```
 
 ## Documentation
