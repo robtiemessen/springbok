@@ -1,0 +1,26 @@
+services:
+  web:
+    build:
+      context: .
+      target: busybox # or alpine
+    image: springbok:busybox
+    environment:
+      DOMAIN: ${DOMAIN:-} # empty = plain HTTP only
+      ACME_EMAIL: ${ACME_EMAIL:-}
+      ACME_STAGING: ${ACME_STAGING:-false}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./public:/www:ro
+      - certs:/data
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    ulimits:
+      nofile: 65536
+    stop_grace_period: 15s
+    restart: unless-stopped
+
+volumes:
+  certs:
