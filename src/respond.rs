@@ -19,7 +19,7 @@ use percent_encoding::percent_decode_str;
 use tokio::task::{JoinHandle, spawn_blocking};
 
 use crate::config::Encoding;
-use crate::proxy::ResponseBody;
+use crate::proxy::{Compressed, ResponseBody};
 use crate::site::{Asset, Content, Entry, Site};
 
 const FILE_CHUNK: usize = 128 * 1024;
@@ -29,6 +29,7 @@ pub enum Body {
     Memory(Bytes),
     File(FileStream),
     Proxied(Box<ResponseBody>),
+    Compressed(Box<Compressed>),
 }
 
 impl HttpBody for Body {
@@ -46,6 +47,7 @@ impl HttpBody for Body {
             }
             Body::File(stream) => stream.poll_chunk(cx),
             Body::Proxied(body) => body.poll_chunk(cx),
+            Body::Compressed(body) => body.poll_chunk(cx),
         }
     }
 
@@ -62,6 +64,7 @@ impl HttpBody for Body {
             Body::Memory(b) => SizeHint::with_exact(b.len() as u64),
             Body::File(stream) => SizeHint::with_exact(stream.remaining),
             Body::Proxied(body) => body.size_hint(),
+            Body::Compressed(_) => SizeHint::default(),
         }
     }
 }
@@ -153,8 +156,19 @@ pub async fn respond<B>(site: &Site, req: &Request<B>) -> Result<Response<Body>,
         Cow::Borrowed(path)
     };
 
-    let (asset, code) = match site.get(&path) {
-        Some(Entry::Asset(asset)) => (asset, StatusCode::OK),
+    let (entry, code) = match site.get(&path) {
+        Some(entry) => (Some(entry), StatusCode::OK),
+        None => match site.get("/index.html").filter(|_| site.spa) {
+            Some(index) => (Some(index), StatusCode::OK),
+            None => (site.get("/404.html"), StatusCode::NOT_FOUND),
+        },
+    };
+    let asset = match entry.as_deref() {
+        Some(Entry::Asset(asset)) => Ok(Cow::Borrowed(asset)),
+        Some(Entry::Live(file)) => match &site.live {
+            Some(live) => live.asset(file).await.map(Cow::Owned),
+            None => Err(io::ErrorKind::NotFound.into()),
+        },
         Some(Entry::Redirect(location)) => {
             let location = match req.uri().query() {
                 None => location.clone(),
@@ -168,16 +182,17 @@ pub async fn respond<B>(site: &Site, req: &Request<B>) -> Result<Response<Body>,
             return Ok(res);
         }
         // Scripts only get here if the proxy isn't set up to run them.
-        Some(Entry::Script { .. }) => return Ok(status(site, StatusCode::NOT_FOUND)),
-        None => match (&site.spa, &site.not_found) {
-            (Some(index), _) => (index, StatusCode::OK),
-            (None, Some(page)) => (page, StatusCode::NOT_FOUND),
-            (None, None) => return Ok(status(site, StatusCode::NOT_FOUND)),
-        },
+        Some(Entry::Script { .. }) | None => return Ok(status(site, StatusCode::NOT_FOUND)),
     };
 
-    let mut res = match serve(asset, code, req.headers()).await {
+    let result = match asset {
+        Ok(asset) => serve(&asset, code, req.headers()).await,
+        Err(e) => Err(e),
+    };
+    let mut res = match result {
         Ok(res) => res,
+        // Deleted a moment ago.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => status(site, StatusCode::NOT_FOUND),
         Err(e) => {
             eprintln!("{path:?}: {e}");
             status(site, StatusCode::INTERNAL_SERVER_ERROR)
@@ -283,13 +298,13 @@ fn ascii(s: String) -> HeaderValue {
     HeaderValue::from_str(&s).expect("digits and punctuation")
 }
 
-struct Accepts {
+pub struct Accepts {
     br: bool,
     gzip: bool,
 }
 
 impl Accepts {
-    fn parse(req: &HeaderMap) -> Self {
+    pub fn parse(req: &HeaderMap) -> Self {
         let (mut br, mut gzip, mut any) = (None, None, false);
         for value in req.get_all(header::ACCEPT_ENCODING) {
             for item in value.to_str().unwrap_or("").split(',') {
@@ -307,7 +322,7 @@ impl Accepts {
         Accepts { br: br.unwrap_or(any), gzip: gzip.unwrap_or(any) }
     }
 
-    fn allows(&self, encoding: Encoding) -> bool {
+    pub fn allows(&self, encoding: Encoding) -> bool {
         match encoding {
             Encoding::Brotli { .. } => self.br,
             Encoding::Gzip { .. } => self.gzip,

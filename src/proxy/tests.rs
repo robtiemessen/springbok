@@ -15,12 +15,13 @@ use tokio_rustls::TlsConnector;
 use super::*;
 use crate::{
     config::{Compression, SiteOptions, parse_routes},
+    deny::Deny,
     server::{Listeners, Shared, bind, run_worker},
 };
 
 struct Springbok {
     addr: SocketAddr,
-    _root: tempfile::TempDir,
+    root: tempfile::TempDir,
     stop: watch::Sender<bool>,
 }
 
@@ -41,10 +42,11 @@ fn options(routes: &str) -> ProxyOptions {
         fastcgi_keepalive: 0,
         fastcgi_root: "/app".into(),
         fastcgi_index: Some("/index.php".into()),
+        compress: ProxyCompression { encodings: vec![], min_size: 0 },
     }
 }
 
-fn site(proxy: &ProxyOptions) -> (tempfile::TempDir, Site) {
+fn site(proxy: &ProxyOptions, live: bool) -> (tempfile::TempDir, Site) {
     let root = tempfile::tempdir().unwrap();
     fs::create_dir_all(root.path().join("blog")).unwrap();
     fs::create_dir_all(root.path().join("uploads")).unwrap();
@@ -58,6 +60,8 @@ fn site(proxy: &ProxyOptions) -> (tempfile::TempDir, Site) {
     }
     let options = SiteOptions {
         spa: false,
+        live,
+        deny: Deny::parse("/private,/uploads/*.php").unwrap(),
         compress: Compression { encodings: vec![], min_size: 0, extensions: vec![] },
         max_file: 1 << 20,
         max_total: 1 << 20,
@@ -71,7 +75,11 @@ fn site(proxy: &ProxyOptions) -> (tempfile::TempDir, Site) {
 }
 
 fn springbok(proxy: ProxyOptions, idle: Duration) -> Springbok {
-    let (root, site) = site(&proxy);
+    springbok_with(proxy, idle, false)
+}
+
+fn springbok_with(proxy: ProxyOptions, idle: Duration, live: bool) -> Springbok {
+    let (root, site) = site(&proxy, live);
     let listener = bind(([127, 0, 0, 1], 0).into(), 1).unwrap().pop().unwrap();
     let addr = listener.local_addr().unwrap();
     let shared = Arc::new(Shared {
@@ -86,7 +94,7 @@ fn springbok(proxy: ProxyOptions, idle: Duration) -> Springbok {
     });
     let (stop, stopping) = watch::channel(false);
     thread::spawn(move || run_worker(Listeners { http: Some(listener), https: None }, shared, stopping));
-    Springbok { addr, _root: root, stop }
+    Springbok { addr, root, stop }
 }
 
 fn start(routes: &str) -> Springbok {
@@ -154,32 +162,34 @@ fn get(to: &Springbok, path: &str) -> String {
 #[test]
 fn routes() {
     let opts = options("/api=http://api/,/api/v2=http://v2,fastcgi://php:9000");
-    let (_root, site) = site(&opts);
-    let proxy = Proxy::new(&opts, None);
-    let show = |method: Method, path: &str| match proxy.route(&site, &method, &path.parse().unwrap()) {
-        Route::Static => "static".to_owned(),
-        Route::Reject => "reject".to_owned(),
-        Route::To(t) => {
-            let uri = path.parse().unwrap();
-            let script = t.script.as_ref().map_or(String::new(), |s| format!(" {}|{}", s.name, s.path_info));
-            format!("{} {}{script}", t.upstream.name, t.path_and_query(&uri))
+    for live in [false, true] {
+        let (_root, site) = site(&opts, live);
+        let proxy = Proxy::new(&opts, None);
+        let show = |method: Method, path: &str| match proxy.route(&site, &method, &path.parse().unwrap()) {
+            Route::Static => "static".to_owned(),
+            Route::Reject => "reject".to_owned(),
+            Route::To(t) => {
+                let uri = path.parse().unwrap();
+                let script = t.script.as_ref().map_or(String::new(), |s| format!(" {}|{}", s.name, s.path_info));
+                format!("{} {}{script}", t.upstream.name, t.path_and_query(&uri))
+            }
+        };
+        let get = |path: &str| show(Method::GET, path);
+        assert_eq!(get("/hello.txt"), "static");
+        assert_eq!(show(Method::POST, "/hello.txt"), "fastcgi://php:9000 /hello.txt");
+        assert_eq!(get("/api"), "http://api:80/ /");
+        assert_eq!(get("/api/users?x=1"), "http://api:80/ /users?x=1");
+        assert_eq!(get("/api/v2/users"), "http://v2:80 /api/v2/users");
+        assert_eq!(get("/apish"), "fastcgi://php:9000 /apish");
+        assert_eq!(get("/"), "fastcgi://php:9000 / /index.php|");
+        assert_eq!(get("/index.php/a%20b?q"), "fastcgi://php:9000 /index.php/a%20b?q /index.php|/a b");
+        assert_eq!(get("/blog/"), "fastcgi://php:9000 /blog/ /blog/index.php|");
+        assert_eq!(get("/blog"), "static"); // redirects to /blog/
+        // Not a script, so it goes to the front controller and never runs photo.jpg.
+        assert_eq!(get("/uploads/photo.jpg/x.php"), "fastcgi://php:9000 /uploads/photo.jpg/x.php");
+        for path in ["/api/../admin", "/api/%2e%2e/admin", "/api/..%2fadmin", "/api/..%5cadmin", "/x%00.php", "/%ff"] {
+            assert_eq!(get(path), "reject", "{path}");
         }
-    };
-    let get = |path: &str| show(Method::GET, path);
-    assert_eq!(get("/hello.txt"), "static");
-    assert_eq!(show(Method::POST, "/hello.txt"), "fastcgi://php:9000 /hello.txt");
-    assert_eq!(get("/api"), "http://api:80/ /");
-    assert_eq!(get("/api/users?x=1"), "http://api:80/ /users?x=1");
-    assert_eq!(get("/api/v2/users"), "http://v2:80 /api/v2/users");
-    assert_eq!(get("/apish"), "fastcgi://php:9000 /apish");
-    assert_eq!(get("/"), "fastcgi://php:9000 / /index.php|");
-    assert_eq!(get("/index.php/a%20b?q"), "fastcgi://php:9000 /index.php/a%20b?q /index.php|/a b");
-    assert_eq!(get("/blog/"), "fastcgi://php:9000 /blog/ /blog/index.php|");
-    assert_eq!(get("/blog"), "static"); // redirects to /blog/
-    // Not a script, so it goes to the front controller and never runs photo.jpg.
-    assert_eq!(get("/uploads/photo.jpg/x.php"), "fastcgi://php:9000 /uploads/photo.jpg/x.php");
-    for path in ["/api/../admin", "/api/%2e%2e/admin", "/api/..%2fadmin", "/api/..%5cadmin", "/x%00.php", "/%ff"] {
-        assert_eq!(get(path), "reject", "{path}");
     }
 }
 
@@ -278,7 +288,10 @@ fn websockets() {
 
 #[test]
 fn upstream_trouble() {
-    let closed = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    // Bound but not listening. Closing it instead would free the port for another test.
+    let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+    socket.bind(&SocketAddr::from(([127, 0, 0, 1], 0)).into()).unwrap();
+    let closed = socket.local_addr().unwrap().as_socket().unwrap();
     let (silent, _) = upstream(|stream| {
         thread::sleep(Duration::from_secs(10));
         drop(stream);
@@ -455,4 +468,138 @@ fn an_unfinished_upload_stays_unfinished() {
     thread::sleep(Duration::from_millis(300));
     assert_eq!(connections.load(Ordering::SeqCst), 1);
     assert!(!completed.load(Ordering::SeqCst));
+}
+
+#[test]
+fn denied_paths_and_new_scripts() {
+    let (addr, _) = fastcgi(|params, _| format!("Content-Type: text/plain\r\n\r\nran {}", params["SCRIPT_NAME"]));
+    let server = springbok_with(options(&format!("fastcgi://{addr}")), Duration::from_secs(30), true);
+    fs::write(server.root.path().join("uploads/evil.php"), "<?php").unwrap();
+    fs::write(server.root.path().join("tool.php"), "<?php secret").unwrap();
+    assert!(get(&server, "/tool.php").ends_with("ran /tool.php"));
+    for path in ["/uploads/evil.php", "/uploads//evil.PHP", "/uploads/evil.php/a.jpg", "/private/anything"] {
+        assert!(get(&server, path).starts_with("HTTP/1.1 403"), "{path}");
+    }
+    assert!(get(&server, "/uploads/photo.jpg").ends_with("jpeg"));
+    // Deleted scripts stop running at once.
+    fs::remove_file(server.root.path().join("tool.php")).unwrap();
+    assert!(get(&server, "/tool.php").ends_with("ran /index.php"));
+}
+
+/// Sends a request that accepts `encoding`; returns the head and the unchunked, unpacked body.
+fn get_packed(to: &Springbok, path: &str, encoding: &str) -> (String, Vec<u8>) {
+    let mut stream = TcpStream::connect(to.addr).unwrap();
+    write!(stream, "GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\nAccept-Encoding: {encoding}\r\n\r\n")
+        .unwrap();
+    let mut reader = BufReader::new(stream);
+    let head = read_head(&mut reader).to_ascii_lowercase();
+    let mut body = Vec::new();
+    if head.contains("transfer-encoding: chunked") {
+        loop {
+            let mut size = String::new();
+            reader.read_line(&mut size).unwrap();
+            let size = usize::from_str_radix(size.trim(), 16).unwrap();
+            let mut chunk = vec![0; size + 2];
+            reader.read_exact(&mut chunk).unwrap();
+            if size == 0 {
+                break;
+            }
+            body.extend(&chunk[..size]);
+        }
+    } else {
+        reader.read_to_end(&mut body).unwrap();
+    }
+    let mut plain = Vec::new();
+    if head.contains("content-encoding: br") {
+        brotli::BrotliDecompress(&mut &body[..], &mut plain).unwrap();
+    } else if head.contains("content-encoding: gzip") {
+        flate2::read::GzDecoder::new(&body[..]).read_to_end(&mut plain).unwrap();
+    } else {
+        plain = body;
+    }
+    (head, plain)
+}
+
+fn compressing(routes: &str) -> Springbok {
+    let encodings = vec![crate::config::Encoding::Brotli { level: 4 }, crate::config::Encoding::Gzip { level: 5 }];
+    let compress = ProxyCompression { encodings, min_size: 100 };
+    springbok(ProxyOptions { compress, ..options(routes) }, Duration::from_secs(30))
+}
+
+#[test]
+fn responses_are_compressed() {
+    let page = |n: usize| (0..n).map(|i| format!("<p>line {i}</p>\n")).collect::<String>();
+    let (addr, _) = fastcgi(move |params, _| match params["REQUEST_URI"].as_str() {
+        "/small" => "Content-Type: text/html\r\n\r\nsmall".into(),
+        "/image" => format!("Content-Type: image/png\r\n\r\n{}", page(100)),
+        "/packed" => format!("Content-Type: text/html\r\nContent-Encoding: x-own\r\n\r\n{}", page(100)),
+        "/fixed" => format!("Content-Type: text/html\r\nCache-Control: no-transform\r\n\r\n{}", page(100)),
+        "/part" => format!("Status: 206\r\nContent-Type: text/html\r\n\r\n{}", page(100)),
+        "/moved" => "Location: /\r\nContent-Type: text/html\r\n\r\n".into(),
+        "/length" => {
+            let body = page(100);
+            format!(
+                "Content-Type: application/ld+json; charset=x\r\nETag: \"a\"\r\nVary: Cookie\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        }
+        _ => format!("Content-Type: text/html; charset=UTF-8\r\n\r\n{}", page(20_000)),
+    });
+    let server = compressing(&format!("fastcgi://{addr}"));
+    for (accept, encoding) in [("gzip, br", "br"), ("gzip", "gzip")] {
+        for (path, lines) in [("/large", 20_000), ("/length", 100)] {
+            let (head, body) = get_packed(&server, path, accept);
+            assert!(head.contains(&format!("content-encoding: {encoding}\r\n")), "{head}");
+            assert!(head.contains("vary: accept-encoding\r\n") && !head.contains("content-length"), "{head}");
+            assert_eq!(body, page(lines).as_bytes());
+        }
+    }
+    assert!(get_packed(&server, "/length", "br").0.contains("etag: w/\"a\"\r\n"));
+    let (head, body) = get_packed(&server, "/large", "identity");
+    assert!(!head.contains("content-encoding") && head.contains("vary: accept-encoding"), "{head}");
+    assert_eq!(body, page(20_000).as_bytes());
+    for path in ["/small", "/image", "/fixed", "/part", "/moved"] {
+        assert!(!get_packed(&server, path, "br").0.contains("content-encoding"), "{path}");
+    }
+    assert!(get_packed(&server, "/packed", "br").0.contains("content-encoding: x-own"));
+    let head = send(&server, "HEAD /large HTTP/1.1\r\nHost: x\r\nConnection: close\r\nAccept-Encoding: br\r\n\r\n");
+    assert!(head.starts_with("HTTP/1.1 200") && head.ends_with("\r\n\r\n"), "{head}");
+}
+
+#[test]
+fn compression_does_not_hold_back_or_hide_errors() {
+    let (addr, _) = upstream(|mut stream| {
+        let head = read_head(&mut BufReader::new(stream.try_clone().unwrap()));
+        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        stream.write_all(b"5\r\nfirst\r\n").unwrap();
+        if head.contains("/slow") {
+            thread::sleep(Duration::from_secs(2));
+            stream.write_all(b"6\r\nsecond\r\n0\r\n\r\n").unwrap();
+        }
+    });
+    let server = compressing(&format!("http://{addr}"));
+    for encoding in ["gzip", "br"] {
+        let started = std::time::Instant::now();
+        let mut stream = TcpStream::connect(server.addr).unwrap();
+        write!(stream, "GET /slow HTTP/1.1\r\nHost: x\r\nConnection: close\r\nAccept-Encoding: {encoding}\r\n\r\n")
+            .unwrap();
+        let mut reader = BufReader::new(stream);
+        assert!(read_head(&mut reader).to_ascii_lowercase().contains(&format!("content-encoding: {encoding}")));
+        let mut size = String::new();
+        reader.read_line(&mut size).unwrap();
+        let mut chunk = vec![0; usize::from_str_radix(size.trim(), 16).unwrap()];
+        reader.read_exact(&mut chunk).unwrap();
+        assert!(started.elapsed() < Duration::from_millis(1500));
+        let mut first = [0; 5];
+        match encoding {
+            "br" => brotli::Decompressor::new(&chunk[..], 4096).read_exact(&mut first).unwrap(),
+            _ => flate2::read::GzDecoder::new(&chunk[..]).read_exact(&mut first).unwrap(),
+        }
+        assert_eq!(&first, b"first");
+        assert_eq!(get_packed(&server, "/slow", encoding).1, b"firstsecond");
+        // The app hangs up halfway: no final chunk, so the client knows.
+        let request =
+            format!("GET /cut HTTP/1.1\r\nHost: x\r\nConnection: close\r\nAccept-Encoding: {encoding}\r\n\r\n");
+        assert!(!send(&server, &request).ends_with("0\r\n\r\n"));
+    }
 }

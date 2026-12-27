@@ -78,6 +78,8 @@ connections, and also picks up a renewed `TLS_CERT` and `TLS_KEY`:
 docker kill -s HUP web
 ```
 
+Sites that change all the time can set [`LIVE=true`](configuration.md#content) instead.
+
 ## Build the image yourself
 
 From a clone of this repository, with BuildKit (standard since Docker 23):

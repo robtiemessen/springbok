@@ -43,7 +43,10 @@ services:
 - **Both containers need the same files.** Springbok only runs scripts it can see,
   which stops attackers from running uploaded files. If PHP has them in another
   place, set `FASTCGI_ROOT`.
-- Reload Springbok after adding a script: `docker kill -s HUP <container>`.
+- Reload Springbok after adding a script: `docker kill -s HUP <container>`. Or set
+  [`LIVE=true`](configuration.md#content), for apps that add files themselves.
+- Is there a folder for uploads? Then make sure that nothing in it can run, for example
+  with `DENY=/uploads/*.php`.
 - Springbok never serves `.php` files as text once a `fastcgi://` rule is set.
 - For FastCGI apps that aren't PHP, set `FASTCGI_INDEX=off`. They then get the
   whole path as `PATH_INFO`.
@@ -64,7 +67,7 @@ trust them. If Springbok is itself behind a proxy or load balancer, set
 `PROXY_TRUST_FORWARDED=true` to keep the incoming ones.
 
 Responses come back unchanged. Over HTTPS, `HSTS` is added if the app doesn't set
-it. Springbok doesn't compress or cache them.
+it. Springbok doesn't cache them, and compresses them only with `PROXY_COMPRESS`.
 
 Paths containing `..` are refused, so nobody can climb out of a `/path` rule.
 
@@ -77,6 +80,7 @@ Paths containing `..` are refused, so nobody can climb out of a `/path` rule.
 | `PROXY_KEEPALIVE` | `32` | Idle HTTP connections to keep per app, for each thread. |
 | `PROXY_PRESERVE_HOST` | `true` | `false` sends the app's own hostname as `Host`, which services elsewhere on the internet usually need. |
 | `PROXY_TRUST_FORWARDED` | `false` | Keep `X-Forwarded-*` from the client. |
+| `PROXY_COMPRESS` | `false` | Compress text the app sends uncompressed, with the encodings in `COMPRESS`. Streaming keeps working. An app can prevent it with `Cache-Control: no-transform`. |
 | `PROXY_CA_FILE` | | PEM root to trust for `https://` apps instead of the public ones. |
 | `FASTCGI_ROOT` | `ROOT` | Where the FastCGI app has the files. |
 | `FASTCGI_INDEX` | `/index.php` | Script for addresses that aren't files. |

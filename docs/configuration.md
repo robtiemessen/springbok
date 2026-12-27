@@ -39,6 +39,8 @@ The container runs as an unprivileged user (uid 65532). Docker lets it use ports
 | Variable | Default | |
 |---|---|---|
 | `ROOT` | `/www` | Directory to serve. |
+| `LIVE` | `false` | Look files up when they are requested. See below. |
+| `DENY` | | Paths to refuse with a 403, comma-separated. See below. |
 | `SPA` | `false` | Serve `/index.html` for unknown paths. |
 | `CACHE_CONTROL` | `public, max-age=3600` | For everything but HTML, which is `no-cache`. |
 | `CSP` | | `Content-Security-Policy` value. |
@@ -47,6 +49,23 @@ The container runs as an unprivileged user (uid 65532). Docker lets it use ports
 - `/404.html`, if present, is used for missing pages.
 - Dotfiles (except `.well-known`) and symlinks leading out of `ROOT` are never
   served. There are no directory listings.
+
+**`LIVE=true`** is for sites that change while Springbok runs, such as WordPress with
+its uploads and plugins. New files are there at once; changed and deleted ones
+within a second. Nothing is loaded at startup: text files are compressed when first
+requested and then kept in memory, up to `CACHE_MAX_TOTAL` including compressed
+copies. Everything else is streamed from disk. Leave it off for sites that only
+change when you deploy, which are then served without touching the disk.
+
+| WordPress' 2,400 files, 6 cores | `LIVE=false` | `LIVE=true` |
+|---|---|---|
+| Script, 87 KB, Brotli | 210,000 requests/s | 211,000 requests/s |
+| Image, 3 KB | 274,000 requests/s | 89,000 requests/s |
+| Memory after the test | 416 MB | 47 MB |
+
+**`DENY`** takes paths in which `*` stands for any characters, for example
+`/private,/uploads/*.php,*.bak`. Case doesn't matter, and everything below a
+matching path is refused too. It goes before all other rules, `PROXY` included.
 
 ## Apps
 
@@ -64,7 +83,8 @@ The container runs as an unprivileged user (uid 65532). Docker lets it use ports
 | `COMPRESS_EXTENSIONS` | | Extra file types, such as `glb,dat`. Text formats, SVG, WASM and TTF/OTF fonts are always included. |
 
 Files are compressed once, at startup, so the level affects start time and not
-request speed. A compressed copy is only kept if it saves at least 10%. Files
+request speed. Responses from apps are only compressed with
+[`PROXY_COMPRESS`](proxy.md#settings). A compressed copy is only kept if it saves at least 10%. Files
 above `CACHE_MAX_FILE` are streamed uncompressed.
 
 ## Performance and limits

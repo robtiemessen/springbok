@@ -118,6 +118,9 @@ impl Worker {
         }
         // Holding on to the site for as long as an upstream takes is fine.
         let site = self.shared.site.load_full();
+        if site.deny.matches(req.uri()) {
+            return Ok(status(&site, StatusCode::FORBIDDEN));
+        }
         if let Some(proxy) = &self.proxy {
             match proxy.route(&site, req.method(), req.uri()) {
                 Route::Static => {}

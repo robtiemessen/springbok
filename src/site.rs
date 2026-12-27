@@ -4,6 +4,7 @@
 //! filesystem path, so path traversal is impossible by construction.
 
 use std::{
+    borrow::Cow,
     collections::HashMap,
     fs, io,
     io::Write,
@@ -20,21 +21,29 @@ use bytes::Bytes;
 use hyper::{HeaderMap, header, header::HeaderValue};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
-use crate::config::{Encoding, SiteOptions};
+use crate::{
+    config::{Encoding, SiteOptions},
+    deny::Deny,
+    live::{Live, LiveFile},
+};
 
 const PATH_ESCAPE: &AsciiSet = &NON_ALPHANUMERIC.remove(b'/').remove(b'-').remove(b'_').remove(b'.').remove(b'~');
 
 pub struct Site {
     entries: HashMap<Box<str>, Entry>,
+    /// If set, `entries` is empty.
+    pub live: Option<Live>,
+    pub deny: Deny,
     /// Security headers for responses that aren't files.
     pub base_headers: HeaderMap,
-    pub not_found: Option<Arc<Asset>>,
-    pub spa: Option<Arc<Asset>>,
+    pub spa: bool,
 }
 
 #[derive(Clone)]
 pub enum Entry {
     Asset(Arc<Asset>),
+    /// Needs Live::asset to become one.
+    Live(Arc<LiveFile>),
     /// A directory requested without its trailing slash.
     Redirect(HeaderValue),
     /// Run by an upstream; its source is never read. `extension` is an index
@@ -66,17 +75,25 @@ pub struct Variant {
     pub headers: HeaderMap,
 }
 
-struct Found {
-    url: String,
-    path: PathBuf,
-    len: u64,
-    modified: SystemTime,
-    in_memory: bool,
+#[derive(Clone, PartialEq)]
+pub struct Found {
+    pub url: String,
+    pub path: PathBuf,
+    pub len: u64,
+    pub modified: SystemTime,
+    pub in_memory: bool,
 }
 
 impl Site {
     pub fn load(root: &Path, opts: &SiteOptions) -> io::Result<Site> {
         let root = root.canonicalize()?;
+        let base_headers = base_headers(opts);
+        let (spa, deny) = (opts.spa, opts.deny.clone());
+        if opts.live {
+            std::fs::read_dir(&root)?;
+            let live = Some(Live::new(root, opts.clone(), base_headers.clone()));
+            return Ok(Site { entries: HashMap::new(), live, deny, base_headers, spa });
+        }
         let mut files = Vec::new();
         let mut dirs = Vec::new();
         walk(&root, &root, "/", &mut vec![root.clone()], &mut files, &mut dirs)?;
@@ -104,7 +121,6 @@ impl Site {
             }
         }
 
-        let base_headers = base_headers(opts);
         let assets = build_all(&files, &base_headers, opts)?;
 
         let mut entries = HashMap::with_capacity(files.len() + dirs.len());
@@ -121,23 +137,18 @@ impl Site {
         for dir in dirs {
             let with_slash = format!("{dir}/");
             if entries.contains_key(with_slash.as_str()) {
-                let location = utf8_percent_encode(&with_slash, PATH_ESCAPE).to_string();
-                let location = HeaderValue::from_str(&location).expect("percent-encoded");
-                entries.insert(dir.into_boxed_str(), Entry::Redirect(location));
+                entries.insert(dir.into_boxed_str(), Entry::Redirect(redirect(&with_slash)));
             }
         }
 
-        let asset = |url: &str| match entries.get(url) {
-            Some(Entry::Asset(a)) => Some(a.clone()),
-            _ => None,
-        };
-        let not_found = asset("/404.html");
-        let spa = if opts.spa { asset("/index.html") } else { None };
-        Ok(Site { not_found, spa, base_headers, entries })
+        Ok(Site { entries, live: None, deny, base_headers, spa })
     }
 
-    pub fn get(&self, path: &str) -> Option<&Entry> {
-        self.entries.get(path)
+    pub fn get(&self, path: &str) -> Option<Cow<'_, Entry>> {
+        match &self.live {
+            None => self.entries.get(path).map(Cow::Borrowed),
+            Some(live) => live.get(path).map(Cow::Owned),
+        }
     }
 
     pub fn has_scripts(&self) -> bool {
@@ -154,15 +165,30 @@ impl Site {
             if let Entry::Asset(asset) = entry {
                 match &asset.content {
                     Content::Disk { .. } => disk += 1,
-                    Content::Memory { identity, encoded } => {
-                        memory += 1;
-                        bytes += identity.body.len() + encoded.iter().map(|(_, v)| v.body.len()).sum::<usize>();
-                    }
+                    Content::Memory { .. } => memory += 1,
                 }
+                bytes += asset.memory();
             }
         }
         (memory, disk, bytes)
     }
+}
+
+impl Asset {
+    /// Bytes held in memory.
+    pub fn memory(&self) -> usize {
+        match &self.content {
+            Content::Disk { .. } => 0,
+            Content::Memory { identity, encoded } => {
+                identity.body.len() + encoded.iter().map(|(_, v)| v.body.len()).sum::<usize>()
+            }
+        }
+    }
+}
+
+/// The Location for a path.
+pub fn redirect(to: &str) -> HeaderValue {
+    HeaderValue::from_str(&utf8_percent_encode(to, PATH_ESCAPE).to_string()).expect("percent-encoded")
 }
 
 fn walk(
@@ -240,11 +266,10 @@ fn build_all(files: &[Found], base: &HeaderMap, opts: &SiteOptions) -> io::Resul
     results.into_iter().map(|(_, r)| r.map(Arc::new)).collect()
 }
 
-fn build(file: &Found, base: &HeaderMap, opts: &SiteOptions) -> io::Result<Asset> {
+pub fn build(file: &Found, base: &HeaderMap, opts: &SiteOptions) -> io::Result<Asset> {
     let context = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", file.path.display()));
     let ext = extension(&file.url);
-    let (mime, text) = mime(&ext);
-    let compressible = text || opts.compress.extensions.contains(&ext);
+    let (mime, _) = mime(&ext);
 
     let mut headers = base.clone();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
@@ -258,7 +283,7 @@ fn build(file: &Found, base: &HeaderMap, opts: &SiteOptions) -> io::Result<Asset
     let content = if file.in_memory {
         let body = fs::read(&file.path).map_err(context)?;
         let mut encoded = Vec::new();
-        if compressible && !opts.compress.encodings.is_empty() {
+        if compressible(&ext, opts) {
             headers.insert(header::VARY, HeaderValue::from_static("accept-encoding"));
             if body.len() >= opts.compress.min_size {
                 for &encoding in &opts.compress.encodings {
@@ -332,9 +357,13 @@ fn compress(data: &[u8], encoding: Encoding) -> io::Result<Vec<u8>> {
 }
 
 /// Lowercase, without the dot; empty if there is none.
-fn extension(url: &str) -> String {
+pub fn extension(url: &str) -> String {
     let name = url.rsplit('/').next().unwrap_or(url);
     name.rsplit_once('.').map_or("", |(_, e)| e).to_ascii_lowercase()
+}
+
+pub fn compressible(ext: &str, opts: &SiteOptions) -> bool {
+    !opts.compress.encodings.is_empty() && (mime(ext).1 || opts.compress.extensions.iter().any(|e| e == ext))
 }
 
 /// (content type, worth compressing)

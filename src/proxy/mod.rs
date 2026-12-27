@@ -3,6 +3,7 @@
 //! Everything here is local to one worker thread, connection pools included,
 //! so proxied requests take no locks and never cross cores.
 
+mod compress;
 mod connect;
 mod fastcgi;
 mod http;
@@ -40,16 +41,20 @@ use tokio::{
 
 use crate::{
     config::{Error, Protocol, ProxyOptions, RoutePattern, UpstreamUrl},
-    respond::{Body, status},
+    respond::{Accepts, Body, status},
     server::Slot,
-    site::{Entry, Site},
+    site::{Entry, Site, extension},
 };
+
+pub use compress::{Compressed, ProxyCompression};
 
 /// One worker's view of the configured routes, with its own connections.
 pub struct Proxy {
     /// Longest prefix first.
     prefixes: Vec<(String, Rc<Upstream>)>,
+    /// These two go together, in the order that Entry::Script numbers them.
     scripts: Vec<Rc<Upstream>>,
+    extensions: Vec<String>,
     fallback: Option<Rc<Upstream>>,
     settings: Rc<Settings>,
 }
@@ -61,6 +66,7 @@ struct Settings {
     fastcgi_root: String,
     fastcgi_index: Option<String>,
     hsts: Option<HeaderValue>,
+    compress: ProxyCompression,
 }
 
 struct Upstream {
@@ -177,6 +183,7 @@ impl Proxy {
         let mut proxy = Proxy {
             prefixes: vec![],
             scripts: vec![],
+            extensions: opts.extensions(),
             fallback: None,
             settings: Rc::new(Settings {
                 timeout: opts.timeout,
@@ -185,6 +192,7 @@ impl Proxy {
                 fastcgi_root: opts.fastcgi_root.clone(),
                 fastcgi_index: opts.fastcgi_index.clone(),
                 hsts,
+                compress: opts.compress.clone(),
             }),
         };
         // Routes to the same place share its connections.
@@ -245,14 +253,18 @@ impl Proxy {
         if self.scripts.is_empty() {
             return None;
         }
-        if let Some(Entry::Script { extension, url }) = site.get(path) {
+        if let Some(Entry::Script { extension, url }) = site.get(path).as_deref() {
             return Some((*extension, Script { name: url.to_string(), path_info: String::new() }));
         }
-        path.match_indices('/').skip(1).find_map(|(i, _)| match site.get(&path[..i]) {
-            Some(Entry::Script { extension, url }) if **url == path[..i] => {
-                Some((*extension, Script { name: url.to_string(), path_info: path[i..].to_owned() }))
+        let parts = path.match_indices('/').skip(1).map(|(i, _)| path.split_at(i));
+        // Looking up a file may cost a disk access, so skip what can't be a script.
+        parts.filter(|(name, _)| self.extensions.contains(&extension(name))).find_map(|(name, rest)| {
+            match site.get(name).as_deref() {
+                Some(Entry::Script { extension, url }) if **url == *name => {
+                    Some((*extension, Script { name: url.to_string(), path_info: rest.to_owned() }))
+                }
+                _ => None,
             }
-            _ => None,
         })
     }
 
@@ -263,6 +275,8 @@ impl Proxy {
         req: Request<Incoming>,
         site: &Site,
     ) -> Response<Body> {
+        let compress = &self.settings.compress;
+        let accepts = (!compress.encodings.is_empty()).then(|| Accepts::parse(req.headers()));
         let result = match &target.upstream.backend {
             Backend::Http(pool) => http::send(pool, &target, &self.settings, client, req).await,
             Backend::FastCgi(pool) => fastcgi::send(pool, &target, &self.settings, client, req).await,
@@ -274,7 +288,10 @@ impl Proxy {
                 {
                     res.headers_mut().entry(header::STRICT_TRANSPORT_SECURITY).or_insert_with(|| hsts.clone());
                 }
-                res
+                match accepts {
+                    Some(accepts) => compress.apply(res, &accepts),
+                    None => res,
+                }
             }
             Err(failure) => {
                 let (code, reason) = match failure {

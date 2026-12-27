@@ -1,4 +1,6 @@
 mod config;
+mod deny;
+mod live;
 mod proxy;
 mod respond;
 mod server;
@@ -46,6 +48,10 @@ fn main() -> ExitCode {
 fn load_site(config: &Config) -> Result<Site, Error> {
     let started = std::time::Instant::now();
     let site = Site::load(&config.root, &config.site).map_err(|e| format!("ROOT {}: {e}", config.root.display()))?;
+    if let Some(live) = &site.live {
+        println!("serving {}, looking files up as they are requested", live.root().display());
+        return Ok(site);
+    }
     let (memory, disk, bytes) = site.stats();
     println!(
         "loaded {}: {memory} files in memory ({:.1} MiB with compressed copies), {disk} streamed from disk, in {:.0?}",
@@ -71,7 +77,7 @@ fn run() -> Result<(), Error> {
             };
             println!("proxy: {what} -> {}", route.upstream);
         }
-        if !config.site.scripts.is_empty() && !site.has_scripts() {
+        if !config.site.scripts.is_empty() && site.live.is_none() && !site.has_scripts() {
             eprintln!(
                 "warning: {} has no scripts to run; the application's files must be there too",
                 config.root.display()

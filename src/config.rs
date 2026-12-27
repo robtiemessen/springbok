@@ -13,6 +13,8 @@ use hyper::header::HeaderValue;
 use rustls::pki_types::ServerName;
 use tokio_rustls::TlsConnector;
 
+use crate::{deny::Deny, proxy::ProxyCompression};
+
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
 pub struct Config {
@@ -33,6 +35,9 @@ pub struct Config {
 #[derive(Clone)]
 pub struct SiteOptions {
     pub spa: bool,
+    /// Look files up per request instead of once at startup.
+    pub live: bool,
+    pub deny: Deny,
     pub compress: Compression,
     pub max_file: u64,
     pub max_total: u64,
@@ -86,6 +91,15 @@ impl Compression {
                 .collect(),
         })
     }
+
+    /// The same encodings at a level that is fast enough to use per request.
+    fn on_the_fly(&self) -> Vec<Encoding> {
+        let fast = |encoding: &Encoding| match *encoding {
+            Encoding::Brotli { level } => Encoding::Brotli { level: level.min(4) },
+            Encoding::Gzip { level } => Encoding::Gzip { level: level.min(5) },
+        };
+        self.encodings.iter().map(fast).collect()
+    }
 }
 
 fn parse_encodings(value: &str, brotli: Encoding, gzip: Encoding) -> Result<Vec<Encoding>, Error> {
@@ -118,6 +132,8 @@ pub struct ProxyOptions {
     pub fastcgi_root: String,
     /// The front controller, starting with a slash.
     pub fastcgi_index: Option<String>,
+    /// Empty means that responses pass unchanged.
+    pub compress: ProxyCompression,
 }
 
 pub struct ProxyRoute {
@@ -229,7 +245,7 @@ impl UpstreamUrl {
 }
 
 impl ProxyOptions {
-    fn from_env(root: &str) -> Result<Option<Self>, Error> {
+    fn from_env(root: &str, compress: &Compression) -> Result<Option<Self>, Error> {
         let Some(list) = var("PROXY").filter(|v| !is_off(v)) else { return Ok(None) };
         let ca = var("PROXY_CA_FILE").map(PathBuf::from);
         let tls = || Ok(TlsConnector::from(Arc::new(crate::tls::client_config(ca.as_deref())?)));
@@ -253,6 +269,10 @@ impl ProxyOptions {
                 Some(v) if is_off(&v) => None,
                 Some(v) => Some(format!("/{}", v.trim_start_matches('/'))),
                 None => Some("/index.php".to_owned()),
+            },
+            compress: ProxyCompression {
+                encodings: if flag("PROXY_COMPRESS", false)? { compress.on_the_fly() } else { vec![] },
+                min_size: compress.min_size,
             },
         }))
     }
@@ -432,7 +452,8 @@ impl Config {
             if matches!(tls, TlsMode::Off) || !trusted_cert { None } else { header("HSTS", Some("max-age=31536000"))? };
 
         let root = var("ROOT").unwrap_or_else(|| "/www".into());
-        let proxy = ProxyOptions::from_env(&root)?;
+        let compress = Compression::from_env()?;
+        let proxy = ProxyOptions::from_env(&root, &compress)?;
         let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
         let config = Config {
             root: root.into(),
@@ -451,7 +472,9 @@ impl Config {
             idle_timeout: Duration::from_secs(parse("IDLE_TIMEOUT", 60)?),
             site: SiteOptions {
                 spa: flag("SPA", false)?,
-                compress: Compression::from_env()?,
+                live: flag("LIVE", false)?,
+                deny: Deny::parse(&var("DENY").unwrap_or_default())?,
+                compress,
                 max_file: parse("CACHE_MAX_FILE", 8 << 20)?,
                 max_total: parse("CACHE_MAX_TOTAL", 256 << 20)?,
                 cache_control: header("CACHE_CONTROL", Some("public, max-age=3600"))?
