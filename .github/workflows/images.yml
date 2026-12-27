@@ -1,0 +1,115 @@
+name: Images
+
+# Tests Springbok and publishes it to ghcr.io, for amd64 and arm64.
+# Free of charge on public repositories: standard runners and public packages
+# aren't billed. Should this repository become private, every job is skipped.
+
+on:
+  push:
+    branches: [main]
+    paths: [src/**, Cargo.toml, Cargo.lock, Dockerfile, .dockerignore, .github/**]
+  workflow_dispatch:
+
+# One at a time, so a cleanup never meets a half-finished publish.
+concurrency: images
+
+permissions: {}
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+
+jobs:
+  build:
+    if: ${{ !github.event.repository.private }}
+    strategy:
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      busybox_amd64: ${{ steps.digests.outputs.busybox_amd64 }}
+      busybox_arm64: ${{ steps.digests.outputs.busybox_arm64 }}
+      alpine_amd64: ${{ steps.digests.outputs.alpine_amd64 }}
+      alpine_arm64: ${{ steps.digests.outputs.alpine_arm64 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo test --locked
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build and try both images
+        run: |
+          for target in busybox alpine; do
+            docker buildx build --load --target "$target" -t "try:$target" .
+            docker run -d --name "$target" --read-only --cap-drop ALL -p 8080:80 -v "$PWD/public:/www:ro" "try:$target"
+            curl -fsS --retry 10 --retry-delay 1 --retry-all-errors http://localhost:8080/ | grep -q 'It works'
+            docker exec "$target" springbok healthcheck
+            docker rm -f "$target"
+          done
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      # Reuses the layers built above. Untagged until both architectures are in.
+      - id: busybox
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: busybox
+          provenance: false
+          labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+      - id: alpine
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: alpine
+          provenance: false
+          labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+      - id: digests
+        env:
+          ARCH: ${{ matrix.arch }}
+          BUSYBOX: ${{ steps.busybox.outputs.digest }}
+          ALPINE: ${{ steps.alpine.outputs.digest }}
+        run: |
+          echo "busybox_$ARCH=$BUSYBOX" >> "$GITHUB_OUTPUT"
+          echo "alpine_$ARCH=$ALPINE" >> "$GITHUB_OUTPUT"
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Point the tags at the new images
+        env:
+          BUSYBOX: ${{ needs.build.outputs.busybox_amd64 }} ${{ needs.build.outputs.busybox_arm64 }}
+          ALPINE: ${{ needs.build.outputs.alpine_amd64 }} ${{ needs.build.outputs.alpine_arm64 }}
+        run: |
+          read -r amd64 arm64 <<< "$BUSYBOX"
+          docker buildx imagetools create -t "$IMAGE:latest" -t "$IMAGE:busybox" "$IMAGE@$amd64" "$IMAGE@$arm64"
+          read -r amd64 arm64 <<< "$ALPINE"
+          docker buildx imagetools create -t "$IMAGE:alpine" "$IMAGE@$amd64" "$IMAGE@$arm64"
+      - name: Delete all older versions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/delete-old-images.sh latest busybox alpine
