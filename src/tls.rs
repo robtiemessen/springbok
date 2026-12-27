@@ -46,6 +46,23 @@ pub fn from_files(cert: &Path, key: &Path, tls13_only: bool) -> Result<Arc<Serve
     )
 }
 
+/// For connecting to others: trusts the given CA, or else the public ones.
+pub fn client_config(ca_file: Option<&Path>) -> Result<ClientConfig, Error> {
+    let mut roots = RootCertStore::empty();
+    match ca_file {
+        None => roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
+        Some(file) => {
+            for cert in CertificateDer::pem_file_iter(file).map_err(|e| format!("{}: {e}", file.display()))? {
+                roots.add(cert?)?;
+            }
+        }
+    }
+    Ok(ClientConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth())
+}
+
 pub struct Acme {
     pub server: Arc<ServerConfig>,
     /// Answers the CA's TLS-ALPN-01 validation connections.
@@ -67,20 +84,8 @@ pub fn acme(opts: &AcmeOptions, tls13_only: bool) -> Result<Acme, Error> {
         })
         .map_err(|e| format!("ACME_CACHE {} must be a writable directory: {e}", opts.cache.display()))?;
 
-    let config = match &opts.ca_file {
-        None => AcmeConfig::new_with_provider(&opts.domains, provider()),
-        Some(file) => {
-            let mut roots = RootCertStore::empty();
-            for cert in CertificateDer::pem_file_iter(file).map_err(|e| format!("{}: {e}", file.display()))? {
-                roots.add(cert?)?;
-            }
-            let client = ClientConfig::builder_with_provider(provider())
-                .with_safe_default_protocol_versions()?
-                .with_root_certificates(roots)
-                .with_no_client_auth();
-            AcmeConfig::new_with_client_config(&opts.domains, Arc::new(client))
-        }
-    };
+    let client = client_config(opts.ca_file.as_deref())?;
+    let config = AcmeConfig::new_with_client_config(&opts.domains, Arc::new(client));
     let config = match &opts.directory {
         AcmeDirectory::LetsEncrypt { production } => config.directory_lets_encrypt(*production),
         AcmeDirectory::Custom(url) => config.directory(url),

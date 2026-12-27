@@ -1,6 +1,6 @@
 <p align="center"><img src="assets/logo.svg" width="160" alt="Springbok logo"></p>
 <h1 align="center">Springbok</h1>
-<p align="center">A fast, hardened web server for static files, with automatic HTTPS.</p>
+<p align="center">A fast, hardened web server for static files and the apps behind them, with automatic HTTPS.</p>
 
 Springbok is a single static Rust binary in a tiny BusyBox or Alpine image. Give
 it a folder and it serves it. Give it a hostname and it gets a Let's Encrypt
@@ -9,6 +9,8 @@ certificate too.
 - **Fast:** files, compressed copies and headers are prepared in memory at startup
 - **Modern TLS:** 1.3 with post-quantum key exchange, 1.2 for older clients, HTTP/2
 - **Automatic HTTPS:** certificates issued and renewed without a helper process
+- **Works with your app:** PHP (FastCGI), HTTP and WebSocket services get whatever
+  isn't a file
 - **Small:** about 4 MB to download, 12 MB on disk (BusyBox, arm64)
 - **Safe by default:** no root, no `unsafe` in its own code, strict timeouts
 
@@ -29,6 +31,7 @@ docker run -p 80:80 -p 443:443 -e DOMAIN=example.com \
 
 - [Installation](docs/installation.md): images, Compose, HTTPS, updating content,
   troubleshooting
+- [Apps behind Springbok](docs/proxy.md): PHP, HTTP services and WebSockets
 - [Configuration](docs/configuration.md): every environment variable
 
 ## How it works

@@ -4,7 +4,6 @@
 //! listener: the kernel spreads connections and no work crosses cores.
 
 use std::{
-    cell::Cell,
     convert::Infallible,
     future::Future,
     io,
@@ -21,8 +20,9 @@ use std::{
 
 use arc_swap::ArcSwap;
 use hyper::{
-    Request,
+    Request, Response, StatusCode,
     body::Incoming,
+    header::HeaderValue,
     server::conn::{http1, http2},
     service::service_fn,
 };
@@ -38,7 +38,9 @@ use tokio::{
 use tokio_rustls::LazyConfigAcceptor;
 
 use crate::{
-    respond::{HttpsRedirect, respond},
+    config::ProxyOptions,
+    proxy::{Activity, Client, Proxy, Route},
+    respond::{Body, HttpsRedirect, respond, status},
     site::Site,
 };
 
@@ -51,6 +53,8 @@ pub struct Shared {
     pub site: ArcSwap<Site>,
     pub tls: Option<Tls>,
     pub redirect: Option<HttpsRedirect>,
+    pub proxy: Option<ProxyOptions>,
+    pub hsts: Option<HeaderValue>,
     pub idle_timeout: Duration,
     pub max_connections: usize,
     pub connections: AtomicUsize,
@@ -99,13 +103,41 @@ fn listen(addr: SocketAddr) -> io::Result<StdListener> {
     Ok(socket.into())
 }
 
+/// What the connections of one worker thread share.
+struct Worker {
+    shared: Arc<Shared>,
+    proxy: Option<Proxy>,
+}
+
+impl Worker {
+    async fn handle(&self, client: &Rc<Client>, req: Request<Incoming>) -> Result<Response<Body>, Infallible> {
+        if !client.secure
+            && let Some(redirect) = &self.shared.redirect
+        {
+            return Ok(redirect.respond(&req));
+        }
+        // Holding on to the site for as long as an upstream takes is fine.
+        let site = self.shared.site.load_full();
+        if let Some(proxy) = &self.proxy {
+            match proxy.route(&site, req.method(), req.uri()) {
+                Route::Static => {}
+                Route::Reject => return Ok(status(&site, StatusCode::BAD_REQUEST)),
+                Route::To(target) => return Ok(proxy.forward(target, client, req, &site).await),
+            }
+        }
+        respond(&site, &req).await
+    }
+}
+
 /// Runs one worker until shutdown, then lets open connections finish.
 pub fn run_worker(listeners: Listeners, shared: Arc<Shared>, stop: watch::Receiver<bool>) -> io::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let tasks = tokio::task::LocalSet::new();
     tasks.block_on(&runtime, async {
-        let http = accept_loop(listeners.http, false, &shared, &stop);
-        let https = accept_loop(listeners.https, true, &shared, &stop);
+        let proxy = shared.proxy.as_ref().map(|opts| Proxy::new(opts, shared.hsts.clone()));
+        let worker = Rc::new(Worker { shared: shared.clone(), proxy });
+        let http = accept_loop(listeners.http, false, &worker, &stop);
+        let https = accept_loop(listeners.https, true, &worker, &stop);
         tokio::join!(http, https);
         let drained = async {
             while shared.connections.load(Ordering::Relaxed) > 0 {
@@ -118,17 +150,18 @@ pub fn run_worker(listeners: Listeners, shared: Arc<Shared>, stop: watch::Receiv
     Ok(())
 }
 
-async fn accept_loop(listener: Option<StdListener>, tls: bool, shared: &Arc<Shared>, stop: &watch::Receiver<bool>) {
+async fn accept_loop(listener: Option<StdListener>, tls: bool, worker: &Rc<Worker>, stop: &watch::Receiver<bool>) {
     let Some(listener) = listener else { return };
     let listener = TcpListener::from_std(listener).expect("listener is non-blocking");
+    let local_port = listener.local_addr().map_or(0, |a| a.port());
     let mut stopping = stop.clone();
     loop {
         let accepted = tokio::select! {
             _ = stopping.wait_for(|s| *s) => return,
             accepted = listener.accept() => accepted,
         };
-        let stream = match accepted {
-            Ok((stream, _)) => stream,
+        let (stream, peer) = match accepted {
+            Ok(accepted) => accepted,
             Err(e) => {
                 // Out of file descriptors, most likely: don't spin.
                 if !matches!(e.kind(), io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset) {
@@ -138,19 +171,32 @@ async fn accept_loop(listener: Option<StdListener>, tls: bool, shared: &Arc<Shar
                 continue;
             }
         };
-        let Some(slot) = Slot::take(shared) else { continue };
+        let Some(slot) = Slot::take(&worker.shared) else { continue };
         let _ = stream.set_nodelay(true);
-        let (shared, stop) = (shared.clone(), stop.clone());
+        let client = Rc::new(Client {
+            peer,
+            local_port,
+            secure: tls,
+            activity: Arc::default(),
+            idle_timeout: worker.shared.idle_timeout,
+            stop: stop.clone(),
+            _slot: slot,
+        });
+        let worker = worker.clone();
         tokio::task::spawn_local(async move {
-            let _slot = slot;
-            // Errors here are clients going away or speaking garbage.
-            let _ = if tls { serve_tls(stream, shared, stop).await } else { serve_plain(stream, shared, stop).await };
+            let stream = Tracked { stream, activity: client.activity.clone() };
+            if tls {
+                // Errors here are clients going away or speaking garbage.
+                let _ = serve_tls(stream, worker, client).await;
+            } else {
+                serve_http1(stream, worker, client).await;
+            }
         });
     }
 }
 
 /// Counts a connection against MAX_CONNECTIONS until dropped.
-struct Slot(Arc<Shared>);
+pub struct Slot(Arc<Shared>);
 
 impl Slot {
     fn take(shared: &Arc<Shared>) -> Option<Slot> {
@@ -165,15 +211,8 @@ impl Drop for Slot {
     }
 }
 
-async fn serve_plain(stream: TcpStream, shared: Arc<Shared>, stop: watch::Receiver<bool>) -> io::Result<()> {
-    let (stream, activity) = Tracked::new(stream);
-    serve_http1(stream, activity, false, shared, stop).await;
-    Ok(())
-}
-
-async fn serve_tls(stream: TcpStream, shared: Arc<Shared>, stop: watch::Receiver<bool>) -> io::Result<()> {
-    let tls = shared.tls.as_ref().expect("TLS listener without TLS config");
-    let (stream, activity) = Tracked::new(stream);
+async fn serve_tls(stream: Tracked, worker: Rc<Worker>, client: Rc<Client>) -> io::Result<()> {
+    let tls = worker.shared.tls.as_ref().expect("TLS listener without TLS config");
     let handshake = async {
         let hello = LazyConfigAcceptor::new(Default::default(), stream).await?;
         if let Some(challenge) = &tls.challenge
@@ -187,79 +226,60 @@ async fn serve_tls(stream: TcpStream, shared: Arc<Shared>, stop: watch::Receiver
     let Some(stream) = timeout(HANDSHAKE_TIMEOUT, handshake).await?? else { return Ok(()) };
 
     if stream.get_ref().1.alpn_protocol() == Some(b"h2") {
-        serve_http2(stream, activity, shared, stop).await;
+        serve_http2(stream, worker, client).await;
     } else {
-        serve_http1(stream, activity, true, shared, stop).await;
+        serve_http1(stream, worker, client).await;
     }
     Ok(())
 }
 
-async fn serve_http1<S: AsyncRead + AsyncWrite + Unpin>(
-    stream: S,
-    activity: Rc<Cell<u64>>,
-    secure: bool,
-    shared: Arc<Shared>,
-    stop: watch::Receiver<bool>,
-) {
-    let service = service_fn(|req: Request<Incoming>| {
-        let shared = &shared;
-        async move {
-            match &shared.redirect {
-                Some(redirect) if !secure => Ok::<_, Infallible>(redirect.respond(&req)),
-                _ => respond(&shared.site.load(), &req).await,
-            }
-        }
-    });
+async fn serve_http1<S>(stream: S, worker: Rc<Worker>, client: Rc<Client>)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let service = service_fn(|req: Request<Incoming>| worker.handle(&client, req));
     let conn = http1::Builder::new()
         .timer(TokioTimer::new())
         .header_read_timeout(HEADER_TIMEOUT)
         .max_buf_size(MAX_HEADER_BYTES)
         .pipeline_flush(true)
-        .serve_connection(TokioIo::new(stream), service);
-    supervise(conn, activity, shared.idle_timeout, stop, |c| c.graceful_shutdown()).await;
+        .serve_connection(TokioIo::new(stream), service)
+        .with_upgrades();
+    supervise(conn, &client, |c| c.graceful_shutdown()).await;
 }
 
-async fn serve_http2<S: AsyncRead + AsyncWrite + Unpin>(
-    stream: S,
-    activity: Rc<Cell<u64>>,
-    shared: Arc<Shared>,
-    stop: watch::Receiver<bool>,
-) {
-    let idle_timeout = shared.idle_timeout;
+async fn serve_http2<S: AsyncRead + AsyncWrite + Unpin>(stream: S, worker: Rc<Worker>, client: Rc<Client>) {
+    let service_client = client.clone();
     let service = service_fn(move |req: Request<Incoming>| {
-        let shared = shared.clone();
-        async move { respond(&shared.site.load(), &req).await }
+        let (worker, client) = (worker.clone(), service_client.clone());
+        async move { worker.handle(&client, req).await }
     });
     let conn = http2::Builder::new(LocalExec)
         .timer(TokioTimer::new())
         .max_concurrent_streams(128)
         .max_header_list_size(MAX_HEADER_BYTES as u32)
         .serve_connection(TokioIo::new(stream), service);
-    supervise(conn, activity, idle_timeout, stop, |c| c.graceful_shutdown()).await;
+    supervise(conn, &client, |c| c.graceful_shutdown()).await;
 }
 
 /// Drives a connection, dropping it once a whole idle period passes with no
-/// bytes moving. This also covers clients that request but never read.
-async fn supervise<C: Future>(
-    conn: C,
-    activity: Rc<Cell<u64>>,
-    idle_timeout: Duration,
-    mut stop: watch::Receiver<bool>,
-    graceful: impl Fn(Pin<&mut C>),
-) {
+/// bytes moving. This also covers clients that request but never read, but not
+/// waiting for an upstream, which has its own timeout.
+async fn supervise<C: Future>(conn: C, client: &Client, graceful: impl Fn(Pin<&mut C>)) {
     let mut conn = pin!(conn);
-    let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + idle_timeout, idle_timeout);
-    let mut seen = activity.get();
+    let mut stop = client.stop.clone();
+    let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + client.idle_timeout, client.idle_timeout);
+    let mut seen = client.activity.moved();
     let mut stopping = false;
     loop {
         tokio::select! {
             biased;
             _ = &mut conn => return,
             _ = tick.tick() => {
-                if activity.get() == seen {
+                if client.activity.moved() == seen && !client.activity.is_waiting() {
                     return;
                 }
-                seen = activity.get();
+                seen = client.activity.moved();
             }
             _ = stop.wait_for(|s| *s), if !stopping => {
                 stopping = true;
@@ -283,18 +303,13 @@ impl<F: Future + 'static> hyper::rt::Executor<F> for LocalExec {
 /// A TCP stream that counts reads and writes that made progress.
 struct Tracked {
     stream: TcpStream,
-    activity: Rc<Cell<u64>>,
+    activity: Arc<Activity>,
 }
 
 impl Tracked {
-    fn new(stream: TcpStream) -> (Self, Rc<Cell<u64>>) {
-        let activity = Rc::new(Cell::new(0));
-        (Tracked { stream, activity: activity.clone() }, activity)
-    }
-
     fn progress<T>(&self, poll: Poll<io::Result<T>>) -> Poll<io::Result<T>> {
         if matches!(poll, Poll::Ready(Ok(_))) {
-            self.activity.set(self.activity.get().wrapping_add(1));
+            self.activity.progress();
         }
         poll
     }

@@ -48,6 +48,11 @@ The container runs as an unprivileged user (uid 65532). Docker lets it use ports
 - Dotfiles (except `.well-known`) and symlinks leading out of `ROOT` are never
   served. There are no directory listings.
 
+## Apps
+
+`PROXY` passes requests that aren't files to PHP or another web service. See
+[Apps behind Springbok](proxy.md) for this and the related settings.
+
 ## Compression
 
 | Variable | Default | |

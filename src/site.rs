@@ -37,6 +37,12 @@ pub enum Entry {
     Asset(Arc<Asset>),
     /// A directory requested without its trailing slash.
     Redirect(HeaderValue),
+    /// Run by an upstream; its source is never read. `extension` is an index
+    /// into SiteOptions::scripts, `url` the script's own address.
+    Script {
+        extension: usize,
+        url: Arc<str>,
+    },
 }
 
 pub struct Asset {
@@ -75,6 +81,19 @@ impl Site {
         let mut dirs = Vec::new();
         walk(&root, &root, "/", &mut vec![root.clone()], &mut files, &mut dirs)?;
 
+        let mut scripts = HashMap::new();
+        files.retain(|f| {
+            let ext = extension(&f.url);
+            let Some(n) = opts.scripts.iter().position(|s| *s == ext) else { return true };
+            let script = Entry::Script { extension: n, url: f.url.as_str().into() };
+            let (dir, name) = f.url.split_at(f.url.rfind('/').map_or(0, |i| i + 1));
+            if name == format!("index.{ext}") {
+                scripts.insert(dir.into(), script.clone());
+            }
+            scripts.insert(f.url.as_str().into(), script);
+            false
+        });
+
         // Small files benefit most from memory, so they get the budget first.
         files.sort_by_key(|f| f.len);
         let mut budget = opts.max_total;
@@ -94,6 +113,10 @@ impl Site {
                 entries.insert(dir.into(), Entry::Asset(asset.clone()));
             }
             entries.insert(file.url.into_boxed_str(), Entry::Asset(asset));
+        }
+        for (url, script) in scripts {
+            // An index.html goes before an index.php.
+            entries.entry(url).or_insert(script);
         }
         for dir in dirs {
             let with_slash = format!("{dir}/");
@@ -115,6 +138,10 @@ impl Site {
 
     pub fn get(&self, path: &str) -> Option<&Entry> {
         self.entries.get(path)
+    }
+
+    pub fn has_scripts(&self) -> bool {
+        self.entries.values().any(|e| matches!(e, Entry::Script { .. }))
     }
 
     /// (files in memory, files streamed from disk, bytes in memory)

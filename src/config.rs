@@ -1,14 +1,17 @@
 //! All configuration comes from environment variables.
 
 use std::{
-    env,
+    env, fmt,
     net::{IpAddr, Ipv6Addr, SocketAddr},
     path::PathBuf,
     str::FromStr,
+    sync::Arc,
     time::Duration,
 };
 
 use hyper::header::HeaderValue;
+use rustls::pki_types::ServerName;
+use tokio_rustls::TlsConnector;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -24,6 +27,7 @@ pub struct Config {
     pub max_connections: usize,
     pub idle_timeout: Duration,
     pub site: SiteOptions,
+    pub proxy: Option<ProxyOptions>,
 }
 
 #[derive(Clone)]
@@ -35,6 +39,8 @@ pub struct SiteOptions {
     pub cache_control: HeaderValue,
     pub hsts: Option<HeaderValue>,
     pub csp: Option<HeaderValue>,
+    /// Extensions of files to run rather than serve.
+    pub scripts: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -100,6 +106,201 @@ fn parse_encodings(value: &str, brotli: Encoding, gzip: Encoding) -> Result<Vec<
         }
     }
     Ok(encodings)
+}
+
+pub struct ProxyOptions {
+    pub routes: Vec<ProxyRoute>,
+    pub timeout: Duration,
+    pub keepalive: usize,
+    pub trust_forwarded: bool,
+    pub preserve_host: bool,
+    pub fastcgi_keepalive: usize,
+    pub fastcgi_root: String,
+    /// The front controller, starting with a slash.
+    pub fastcgi_index: Option<String>,
+}
+
+pub struct ProxyRoute {
+    pub pattern: RoutePattern,
+    pub upstream: UpstreamUrl,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum RoutePattern {
+    /// Without a trailing slash, so everything is "".
+    Prefix(String),
+    Extension(String),
+    /// Whatever isn't a file in ROOT.
+    Fallback,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Protocol {
+    Http,
+    FastCgi,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Address {
+    Tcp(String, u16),
+    Unix(PathBuf),
+}
+
+#[derive(Clone)]
+pub struct UpstreamUrl {
+    pub protocol: Protocol,
+    pub address: Address,
+    pub path: Option<String>,
+    pub tls: Option<(TlsConnector, ServerName<'static>)>,
+}
+
+impl fmt::Display for UpstreamUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let scheme = match (self.protocol, &self.tls) {
+            (Protocol::FastCgi, _) => "fastcgi",
+            (Protocol::Http, None) => "http",
+            (Protocol::Http, Some(_)) => "https",
+        };
+        match &self.address {
+            Address::Unix(path) => write!(f, "{scheme}://unix:{}", path.display()),
+            Address::Tcp(host, port) if host.contains(':') => write!(f, "{scheme}://[{host}]:{port}"),
+            Address::Tcp(host, port) => write!(f, "{scheme}://{host}:{port}"),
+        }?;
+        f.write_str(self.path.as_deref().unwrap_or(""))
+    }
+}
+
+impl UpstreamUrl {
+    fn parse(url: &str, tls: &impl Fn() -> Result<TlsConnector, Error>) -> Result<Self, Error> {
+        let invalid = |why: &str| Error::from(format!("PROXY: {url:?}: {why}"));
+        let (scheme, rest) =
+            url.split_once("://").ok_or_else(|| invalid("expected http://, https:// or fastcgi://"))?;
+        let (protocol, default_port) = match scheme {
+            "http" => (Protocol::Http, Some(80)),
+            "https" => (Protocol::Http, Some(443)),
+            "fastcgi" => (Protocol::FastCgi, None),
+            _ => return Err(invalid("expected http://, https:// or fastcgi://")),
+        };
+        if let Some(path) = rest.strip_prefix("unix:") {
+            if !path.starts_with('/') || scheme == "https" {
+                return Err(invalid("expected http://unix:/path or fastcgi://unix:/path"));
+            }
+            return Ok(UpstreamUrl { protocol, address: Address::Unix(path.into()), path: None, tls: None });
+        }
+        let (authority, path) = match rest.find('/') {
+            Some(i) => (&rest[..i], Some(rest[i..].to_owned())),
+            None => (rest, None),
+        };
+        if path.as_ref().is_some_and(|p| p.contains(['?', '#']) || !p.is_ascii()) {
+            return Err(invalid("the path can't have a query and must be plain ASCII"));
+        }
+        if path.is_some() && protocol == Protocol::FastCgi {
+            return Err(invalid("fastcgi:// takes no path"));
+        }
+        let (host, port) = match authority.rsplit_once(':') {
+            Some((host, port)) if !port.ends_with(']') => {
+                (host, Some(port.parse::<u16>().map_err(|_| invalid("invalid port"))?))
+            }
+            _ => (authority, None),
+        };
+        let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+        if host.is_empty() || host.contains(['@', '[', ']', ' ']) {
+            return Err(invalid("invalid host"));
+        }
+        let port = port.or(default_port).ok_or_else(|| invalid("missing port"))?;
+        let tls = match scheme {
+            "https" => {
+                let name = ServerName::try_from(host.to_owned()).map_err(|_| invalid("invalid host"))?;
+                Some((tls()?, name))
+            }
+            _ => None,
+        };
+        Ok(UpstreamUrl { protocol, address: Address::Tcp(host.to_owned(), port), path, tls })
+    }
+
+    /// The Host this upstream goes by itself.
+    pub fn host_header(&self) -> Option<HeaderValue> {
+        let Address::Tcp(host, port) = &self.address else { return None };
+        let host = if host.contains(':') { format!("[{host}]") } else { host.clone() };
+        let default = if self.tls.is_some() { 443 } else { 80 };
+        let host = if *port == default { host } else { format!("{host}:{port}") };
+        HeaderValue::from_str(&host).ok()
+    }
+}
+
+impl ProxyOptions {
+    fn from_env(root: &str) -> Result<Option<Self>, Error> {
+        let Some(list) = var("PROXY").filter(|v| !is_off(v)) else { return Ok(None) };
+        let ca = var("PROXY_CA_FILE").map(PathBuf::from);
+        let tls = || Ok(TlsConnector::from(Arc::new(crate::tls::client_config(ca.as_deref())?)));
+        let path = |name: &str, default: &str| -> Result<String, Error> {
+            let path = var(name).unwrap_or_else(|| default.to_owned());
+            if path.starts_with('/') { Ok(path) } else { Err(format!("{name}: must start with a slash").into()) }
+        };
+        let timeout = Duration::from_secs(parse("PROXY_TIMEOUT", 60)?);
+        if timeout.is_zero() {
+            return Err("PROXY_TIMEOUT must be greater than 0".into());
+        }
+        Ok(Some(ProxyOptions {
+            routes: parse_routes(&list, &tls)?,
+            timeout,
+            keepalive: parse("PROXY_KEEPALIVE", 32)?,
+            trust_forwarded: flag("PROXY_TRUST_FORWARDED", false)?,
+            preserve_host: flag("PROXY_PRESERVE_HOST", true)?,
+            fastcgi_keepalive: parse("FASTCGI_KEEPALIVE", 0)?,
+            fastcgi_root: path("FASTCGI_ROOT", root)?.trim_end_matches('/').to_owned(),
+            fastcgi_index: match var("FASTCGI_INDEX") {
+                Some(v) if is_off(&v) => None,
+                Some(v) => Some(format!("/{}", v.trim_start_matches('/'))),
+                None => Some("/index.php".to_owned()),
+            },
+        }))
+    }
+
+    /// In the order that Entry::Script and Proxy number them.
+    pub fn extensions(&self) -> Vec<String> {
+        let extension = |r: &ProxyRoute| match &r.pattern {
+            RoutePattern::Extension(e) => Some(e.clone()),
+            _ => None,
+        };
+        self.routes.iter().filter_map(extension).collect()
+    }
+}
+
+/// Parses "/path=url", ".ext=url" and plain "url", separated by commas.
+pub fn parse_routes(list: &str, tls: &impl Fn() -> Result<TlsConnector, Error>) -> Result<Vec<ProxyRoute>, Error> {
+    let mut routes: Vec<ProxyRoute> = Vec::new();
+    for item in list.split(',').map(str::trim).filter(|i| !i.is_empty()) {
+        let (pattern, url) = match item.split_once('=') {
+            Some((pattern, url)) if pattern.starts_with('/') => {
+                if !pattern.is_ascii() || pattern.contains(['%', '?', '#', ' ']) {
+                    return Err(format!("PROXY: {pattern:?} must be a plain path").into());
+                }
+                (RoutePattern::Prefix(pattern.trim_end_matches('/').to_owned()), url)
+            }
+            Some((pattern, url)) if pattern.starts_with('.') => {
+                (RoutePattern::Extension(pattern[1..].to_ascii_lowercase()), url)
+            }
+            _ => (RoutePattern::Fallback, item),
+        };
+        if routes.iter().any(|r| r.pattern == pattern) {
+            return Err(format!("PROXY: {item:?} repeats an earlier rule").into());
+        }
+        let upstream = UpstreamUrl::parse(url.trim(), tls)?;
+        if upstream.path.is_some() && !matches!(pattern, RoutePattern::Prefix(_)) {
+            return Err(format!("PROXY: {item:?}: only a /path rule can have a path in its URL").into());
+        }
+        routes.push(ProxyRoute { pattern, upstream });
+    }
+    // Never hand out PHP source, which tends to hold passwords, as a download.
+    let php = RoutePattern::Extension("php".to_owned());
+    if !routes.iter().any(|r| r.pattern == php)
+        && let Some(fastcgi) = routes.iter().rev().find(|r| r.upstream.protocol == Protocol::FastCgi)
+    {
+        let upstream = fastcgi.upstream.clone();
+        routes.push(ProxyRoute { pattern: php, upstream });
+    }
+    Ok(routes)
 }
 
 pub enum TlsMode {
@@ -230,9 +431,11 @@ impl Config {
         let hsts =
             if matches!(tls, TlsMode::Off) || !trusted_cert { None } else { header("HSTS", Some("max-age=31536000"))? };
 
+        let root = var("ROOT").unwrap_or_else(|| "/www".into());
+        let proxy = ProxyOptions::from_env(&root)?;
         let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
         let config = Config {
-            root: var("ROOT").unwrap_or_else(|| "/www".into()).into(),
+            root: root.into(),
             http_addr,
             https_addr,
             https_public_port: parse("HTTPS_PUBLIC_PORT", 443)?,
@@ -255,7 +458,9 @@ impl Config {
                     .unwrap_or_else(|| HeaderValue::from_static("no-store")),
                 hsts,
                 csp: header("CSP", None)?,
+                scripts: proxy.as_ref().map_or_else(Vec::new, |p| p.extensions()),
             },
+            proxy,
         };
         if config.http_addr.is_none() && matches!(config.tls, TlsMode::Off) {
             return Err("HTTP_PORT=off needs TLS: set DOMAIN, or TLS_CERT and TLS_KEY".into());
@@ -269,7 +474,7 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
-    use super::{Encoding, parse_encodings, valid_domain};
+    use super::*;
 
     #[test]
     fn compression_list() {
@@ -284,6 +489,41 @@ mod tests {
             ("br,", None),
         ] {
             assert_eq!(parse_encodings(value, br, gz).ok(), expected, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn proxy_routes() {
+        let show = |list: &str| -> Result<Vec<String>, String> {
+            let tls = || Ok(TlsConnector::from(Arc::new(crate::tls::client_config(None)?)));
+            let routes = parse_routes(list, &tls).map_err(|e| e.to_string())?;
+            Ok(routes.iter().map(|r| format!("{:?} {}", r.pattern, r.upstream)).collect())
+        };
+        assert_eq!(show("http://app").unwrap(), ["Fallback http://app:80"]);
+        assert_eq!(
+            show("/api/=http://api:3000/v1, .cgi=fastcgi://[::1]:9000,https://example.com").unwrap(),
+            [
+                "Prefix(\"/api\") http://api:3000/v1",
+                "Extension(\"cgi\") fastcgi://[::1]:9000",
+                "Fallback https://example.com:443",
+                // PHP source is protected even if nobody asked.
+                "Extension(\"php\") fastcgi://[::1]:9000",
+            ]
+        );
+        assert_eq!(show(".php=http://unix:/run/a.sock").unwrap(), ["Extension(\"php\") http://unix:/run/a.sock"]);
+        for bad in [
+            "app:3000",
+            "fastcgi://php",
+            "ftp://x:1",
+            "http://",
+            "http://a:99999",
+            "http://a,http://b",
+            "http://a/path",
+            "/a=fastcgi://b:1/path",
+            "/a%20b=http://c",
+            "http://user@host",
+        ] {
+            assert!(show(bad).is_err(), "{bad}");
         }
     }
 

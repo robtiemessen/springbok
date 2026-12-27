@@ -16,6 +16,7 @@ fn options() -> SiteOptions {
         cache_control: HeaderValue::from_static("public, max-age=3600"),
         hsts: None,
         csp: None,
+        scripts: vec![],
     }
 }
 

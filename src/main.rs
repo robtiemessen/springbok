@@ -1,4 +1,5 @@
 mod config;
+mod proxy;
 mod respond;
 mod server;
 mod site;
@@ -18,7 +19,7 @@ use tokio::{
     sync::watch,
 };
 
-use config::{Config, Error, TlsMode};
+use config::{Config, Error, RoutePattern, TlsMode};
 use respond::HttpsRedirect;
 use server::{Listeners, Shared, Tls};
 use site::Site;
@@ -59,8 +60,24 @@ fn load_site(config: &Config) -> Result<Site, Error> {
 }
 
 fn run() -> Result<(), Error> {
-    let config = Config::from_env()?;
+    let mut config = Config::from_env()?;
     let site = load_site(&config)?;
+    if let Some(proxy) = &config.proxy {
+        for route in &proxy.routes {
+            let what = match &route.pattern {
+                RoutePattern::Prefix(prefix) => format!("{prefix}/"),
+                RoutePattern::Extension(ext) => format!(".{ext} files"),
+                RoutePattern::Fallback => "anything that isn't a file".to_owned(),
+            };
+            println!("proxy: {what} -> {}", route.upstream);
+        }
+        if !config.site.scripts.is_empty() && !site.has_scripts() {
+            eprintln!(
+                "warning: {} has no scripts to run; the application's files must be there too",
+                config.root.display()
+            );
+        }
+    }
 
     let mut acme_state = None;
     let (tls, domains) = match &config.tls {
@@ -98,6 +115,8 @@ fn run() -> Result<(), Error> {
         redirect: (tls.is_some() && config.https_redirect)
             .then_some(HttpsRedirect { domains, port: config.https_public_port }),
         tls,
+        proxy: config.proxy.take(),
+        hsts: config.site.hsts.clone(),
         idle_timeout: config.idle_timeout,
         max_connections: config.max_connections,
         connections: AtomicUsize::new(0),
@@ -155,7 +174,8 @@ fn reload(config: &Config, shared: &Shared) {
     }
 }
 
-/// `springbok healthcheck`: does the server answer HTTP at all?
+/// `springbok healthcheck`: does the server answer HTTP at all? "*" isn't a path,
+/// so this never reaches an upstream.
 fn healthcheck() -> Result<(), Error> {
     const TIMEOUT: Duration = Duration::from_secs(2);
     let config = Config::from_env()?;
@@ -167,7 +187,7 @@ fn healthcheck() -> Result<(), Error> {
     let mut stream = TcpStream::connect_timeout(&SocketAddr::new(ip, addr.port()), TIMEOUT)?;
     if http {
         stream.set_read_timeout(Some(TIMEOUT))?;
-        stream.write_all(b"HEAD / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
+        stream.write_all(b"OPTIONS * HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
         let mut reply = [0; 9];
         stream.read_exact(&mut reply)?;
         if &reply != b"HTTP/1.1 " {

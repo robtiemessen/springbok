@@ -19,6 +19,7 @@ use percent_encoding::percent_decode_str;
 use tokio::task::{JoinHandle, spawn_blocking};
 
 use crate::config::Encoding;
+use crate::proxy::ResponseBody;
 use crate::site::{Asset, Content, Entry, Site};
 
 const FILE_CHUNK: usize = 128 * 1024;
@@ -27,6 +28,7 @@ pub enum Body {
     Empty,
     Memory(Bytes),
     File(FileStream),
+    Proxied(Box<ResponseBody>),
 }
 
 impl HttpBody for Body {
@@ -43,24 +45,23 @@ impl HttpBody for Body {
                 Poll::Ready(Some(Ok(Frame::data(bytes))))
             }
             Body::File(stream) => stream.poll_chunk(cx),
+            Body::Proxied(body) => body.poll_chunk(cx),
         }
     }
 
     fn is_end_stream(&self) -> bool {
-        self.len() == 0
+        match self {
+            Body::Proxied(body) => body.is_end_stream(),
+            _ => self.size_hint().exact() == Some(0),
+        }
     }
 
     fn size_hint(&self) -> SizeHint {
-        SizeHint::with_exact(self.len())
-    }
-}
-
-impl Body {
-    fn len(&self) -> u64 {
         match self {
-            Body::Empty => 0,
-            Body::Memory(b) => b.len() as u64,
-            Body::File(stream) => stream.remaining,
+            Body::Empty => SizeHint::with_exact(0),
+            Body::Memory(b) => SizeHint::with_exact(b.len() as u64),
+            Body::File(stream) => SizeHint::with_exact(stream.remaining),
+            Body::Proxied(body) => body.size_hint(),
         }
     }
 }
@@ -166,6 +167,8 @@ pub async fn respond<B>(site: &Site, req: &Request<B>) -> Result<Response<Body>,
             res.headers_mut().insert(header::LOCATION, location);
             return Ok(res);
         }
+        // Scripts only get here if the proxy isn't set up to run them.
+        Some(Entry::Script { .. }) => return Ok(status(site, StatusCode::NOT_FOUND)),
         None => match (&site.spa, &site.not_found) {
             (Some(index), _) => (index, StatusCode::OK),
             (None, Some(page)) => (page, StatusCode::NOT_FOUND),
@@ -187,7 +190,7 @@ pub async fn respond<B>(site: &Site, req: &Request<B>) -> Result<Response<Body>,
 }
 
 /// A bodyless response for anything that isn't a file.
-fn status(site: &Site, code: StatusCode) -> Response<Body> {
+pub fn status(site: &Site, code: StatusCode) -> Response<Body> {
     let mut res = Response::new(Body::Empty);
     *res.status_mut() = code;
     *res.headers_mut() = site.base_headers.clone();
